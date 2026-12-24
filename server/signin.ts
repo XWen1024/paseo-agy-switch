@@ -170,7 +170,7 @@ export class SignInManager {
           HOME: tmpHome,
           AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
           SSH_CONNECTION: process.env.SSH_CONNECTION || FAKE_SSH_CONNECTION,
-          BROWSER: "/usr/bin/false",
+          BROWSER: process.platform === "win32" ? "" : "/usr/bin/false",
           AGY_CLI_DISABLE_AUTO_UPDATE: "1",
         },
         stdio: ["pipe", "pipe", "pipe"],

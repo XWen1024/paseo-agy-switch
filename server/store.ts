@@ -3,7 +3,16 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { usageSnapshotSchema, type SavedAccount, type UsageSnapshot } from "../shared/contracts";
+import {
+  autoSwitchConfigSchema,
+  DEFAULT_AUTO_SWITCH_CONFIG,
+  quotaGroupSchema,
+  usageSnapshotSchema,
+  type AutoSwitchConfig,
+  type QuotaGroup,
+  type SavedAccount,
+  type UsageSnapshot,
+} from "../shared/contracts";
 import type { CredentialSnapshot } from "./credentials";
 
 const storedAccountSchema = z.object({
@@ -11,12 +20,18 @@ const storedAccountSchema = z.object({
   alias: z.string().min(1),
   email: z.string().nullable(),
   savedAt: z.string(),
+  disabled: z.boolean().default(false),
+  groups: z.array(quotaGroupSchema).default([]),
+  quotaSyncedAt: z.string().nullable().default(null),
+  lastUsedAt: z.string().nullable().default(null),
 });
 
 const configSchema = z.object({
   version: z.literal(1),
   activeAccountId: z.string().nullable(),
   accounts: z.array(storedAccountSchema),
+  autoSwitch: autoSwitchConfigSchema.default(DEFAULT_AUTO_SWITCH_CONFIG),
+  lastAutoSwitchAtMs: z.number().nonnegative().default(0),
 });
 
 const tokenFileSchema = z.object({
@@ -83,9 +98,9 @@ export class AccountStore {
   }
 
   private async writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
-    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
     await fs.writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-    await fs.chmod(tmp, 0o600);
+    await fs.chmod(tmp, 0o600).catch(() => undefined);
     await fs.rename(tmp, filePath);
   }
 
@@ -95,7 +110,13 @@ export class AccountStore {
       return configSchema.parse(JSON.parse(raw));
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-        return { version: 1, activeAccountId: null, accounts: [] };
+        return {
+          version: 1,
+          activeAccountId: null,
+          accounts: [],
+          autoSwitch: { ...DEFAULT_AUTO_SWITCH_CONFIG },
+          lastAutoSwitchAtMs: 0,
+        };
       }
       throw error;
     }
@@ -112,13 +133,16 @@ export class AccountStore {
     credential: CredentialSnapshot;
     /** 是否同时将保存的账号标记为当前活跃账号（保存当前登录为 true，独立 OAuth 添加新账号为 false） */
     markActive?: boolean;
+    /** 可选写入的初始配额快照 */
+    groups?: QuotaGroup[];
+    quotaSyncedAt?: string | null;
   }): Promise<{ config: StoreConfig; saved: SavedAccount }> {
     await this.ensureDirs();
     const config = await this.readConfig();
     const trimmedAlias = params.alias.trim();
     const now = new Date().toISOString();
 
-    // 若别名已存在，直接覆盖更新该账号快照
+    // 若别名已存在，直接覆盖更新该账号快照并保留既有元信息
     const existing = config.accounts.find(
       (item) => item.alias.toLowerCase() === trimmedAlias.toLowerCase(),
     );
@@ -133,6 +157,10 @@ export class AccountStore {
       alias: trimmedAlias,
       email: params.email ?? existing?.email ?? null,
       savedAt: now,
+      disabled: existing?.disabled ?? false,
+      groups: params.groups ?? existing?.groups ?? [],
+      quotaSyncedAt: params.quotaSyncedAt !== undefined ? params.quotaSyncedAt : (existing?.quotaSyncedAt ?? null),
+      lastUsedAt: params.markActive === false ? (existing?.lastUsedAt ?? null) : now,
     };
 
     const nextAccounts = existing
@@ -140,6 +168,7 @@ export class AccountStore {
       : [...config.accounts, saved];
 
     const nextConfig: StoreConfig = {
+      ...config,
       version: 1,
       activeAccountId: params.markActive === false ? config.activeAccountId : id,
       accounts: nextAccounts,
@@ -148,17 +177,89 @@ export class AccountStore {
     return { config: nextConfig, saved };
   }
 
+  async backupAccountCredential(accountId: string, credential: CredentialSnapshot): Promise<void> {
+    await this.ensureDirs();
+    await this.writeJsonAtomic(this.tokenPath(accountId), credential);
+  }
+
   async readAccountCredential(accountId: string): Promise<CredentialSnapshot> {
     const raw = await fs.readFile(this.tokenPath(accountId), "utf8");
     return tokenFileSchema.parse(JSON.parse(raw));
   }
 
-  async setActiveAccount(accountId: string): Promise<StoreConfig> {
+  async setActiveAccount(
+    accountId: string,
+    options?: { auto?: boolean; nowMs?: number },
+  ): Promise<StoreConfig> {
     const config = await this.readConfig();
     if (!config.accounts.some((item) => item.id === accountId)) {
       throw new Error("目标账号不存在。");
     }
-    const nextConfig: StoreConfig = { ...config, activeAccountId: accountId };
+    const nowMs = options?.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextConfig: StoreConfig = {
+      ...config,
+      activeAccountId: accountId,
+      lastAutoSwitchAtMs: options?.auto ? nowMs : config.lastAutoSwitchAtMs,
+      accounts: config.accounts.map((item) =>
+        item.id === accountId ? { ...item, lastUsedAt: nowIso } : item,
+      ),
+    };
+    await this.writeConfig(nextConfig);
+    return nextConfig;
+  }
+
+  /** 将当前活跃账号刚观测到的真实配额快照落盘（绝不探测闲置账号） */
+  async recordAccountQuota(
+    accountId: string,
+    groups: QuotaGroup[],
+    syncedAtIso: string,
+  ): Promise<StoreConfig | null> {
+    if (groups.length === 0) return null;
+    const config = await this.readConfig();
+    const idx = config.accounts.findIndex((item) => item.id === accountId);
+    if (idx < 0) return null;
+
+    const current = config.accounts[idx]!;
+    const updated: SavedAccount = {
+      ...current,
+      groups,
+      quotaSyncedAt: syncedAtIso,
+      lastUsedAt: current.lastUsedAt ?? syncedAtIso,
+    };
+    const nextConfig: StoreConfig = {
+      ...config,
+      accounts: config.accounts.map((item, i) => (i === idx ? updated : item)),
+    };
+    await this.writeConfig(nextConfig);
+    return nextConfig;
+  }
+
+  async setAccountDisabled(accountId: string, disabled: boolean): Promise<StoreConfig> {
+    const config = await this.readConfig();
+    if (!config.accounts.some((item) => item.id === accountId)) {
+      throw new Error("目标账号不存在。");
+    }
+    const nextConfig: StoreConfig = {
+      ...config,
+      accounts: config.accounts.map((item) =>
+        item.id === accountId ? { ...item, disabled } : item,
+      ),
+    };
+    await this.writeConfig(nextConfig);
+    return nextConfig;
+  }
+
+  async updateAutoSwitchConfig(patch: Partial<AutoSwitchConfig>): Promise<StoreConfig> {
+    const config = await this.readConfig();
+    const nextAutoSwitch = autoSwitchConfigSchema.parse({
+      ...config.autoSwitch,
+      ...patch,
+    });
+    const nextConfig: StoreConfig = {
+      ...config,
+      autoSwitch: nextAutoSwitch,
+    };
     await this.writeConfig(nextConfig);
     return nextConfig;
   }
@@ -169,6 +270,7 @@ export class AccountStore {
     const nextAccounts = config.accounts.filter((item) => item.id !== accountId);
     const nextActive = config.activeAccountId === accountId ? null : config.activeAccountId;
     const nextConfig: StoreConfig = {
+      ...config,
       version: 1,
       activeAccountId: nextActive,
       accounts: nextAccounts,

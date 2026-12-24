@@ -51,6 +51,9 @@ export async function resolveAgyBinary(): Promise<string> {
     "/opt/homebrew/bin/agy",
     "/usr/local/bin/agy",
   ];
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    candidates.unshift(path.join(process.env.LOCALAPPDATA, "agy", "bin", "agy.exe"));
+  }
   const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {
     candidates.unshift(path.join(dir, process.platform === "win32" ? "agy.exe" : "agy"));
@@ -209,7 +212,7 @@ function runSingleAgyUsage(agyBinary: string, timeoutMs: number): Promise<UsageS
       env: {
         ...process.env,
         // 禁止在后台查询时弹出浏览器或触发 CLI 自动更新
-        BROWSER: "/usr/bin/false",
+        BROWSER: process.platform === "win32" ? "" : "/usr/bin/false",
         AGY_CLI_DISABLE_AUTO_UPDATE: "1",
       },
       stdio: ["ignore", "pipe", "pipe"],
