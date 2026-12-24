@@ -1,18 +1,17 @@
-Antigravity Switch is a lightweight Paseo plugin for manually switching local Antigravity (`agy`) accounts and viewing the active account's 5-hour and weekly quota in the sidebar status bar.
+Antigravity Switch is a lightweight Paseo plugin for managing local Antigravity (`agy` CLI) accounts, viewing the active account's 5-hour and weekly quota in the sidebar status bar, and optionally auto-switching accounts when quota runs out.
 
-The plugin mounts a single compact quota bar in Paseo's sidebar footer styled to match the built-in usage summary. Clicking the bar opens a popover to inspect reset countdowns, refresh quota on demand, save the current login, add another Google account, or switch manually between saved account snapshots. When either the 5-hour or weekly quota reaches 0% and multiple accounts are saved, the footer bar switches in place to a one-click button to manually switch to the next saved account and refresh its quota. It also registers a Paseo usage source so the active account appears in the built-in Usage modal without duplicating the bottom summary row.
+The plugin mounts a single compact quota bar in Paseo's sidebar footer styled to match the built-in usage summary. Clicking the bar opens a popover to inspect reset countdowns, refresh quota on demand, save the current login, add another Google account, switch manually between saved account snapshots, or enable opt-in quota-exhausted auto-switching. When auto-switch is enabled, the plugin ranks backup accounts using locally recorded offline snapshots (accounting for elapsed reset windows without probing idle accounts), defers safely whenever any running turn, background work, pending permission prompt, or external `agy` process is active, verifies credentials on readback after switching, reloads recently active idle Paseo sessions, and optionally resumes a single quota-failed turn under strict rate limits (disabled by default).
 
 ## Setup
 
 - Requires Paseo 0.18.2 or later and the official Antigravity (`agy`) CLI installed on the daemon host.
 - Supported on macOS and Linux (including SSH sessions).
 - Sign in to Antigravity in your terminal with `agy`, or click the Antigravity quota bar in Paseo's sidebar footer and choose "Add account" to sign in through the official `agy acp --disable-telemetry --login` OAuth flow.
-- To switch accounts, end any running `agy` sessions first, select a saved account in the popover, confirm the switch, and open a new session.
+- Auto-switch and auto-resume are both disabled by default and can be enabled per host from the popover.
 
 ## Data access, permissions, and limitations
 
-- Local commands: executes `agy usage --json` to read quota for the active login only, `agy acp --disable-telemetry --login` when the user explicitly starts adding an account, `ps` to detect running `agy` sessions before switching, and macOS `/usr/bin/security` (via stdin) to read and update the `service="gemini"`, `account="antigravity"` login keychain entry.
+- Local commands: executes `agy usage --json` for the active login only (never probing idle accounts), `agy acp --disable-telemetry --login` when adding an account, `ps` to detect running `agy` / `language_server` processes (fail-closed if unavailable), and macOS `/usr/bin/security` (via stdin) to read and update the `service="gemini"`, `account="antigravity"` login keychain entry.
 - Network requests: the plugin makes no direct network calls of its own. All authentication and quota requests are performed by the local `agy` CLI with Google's official endpoints.
-- Local storage: saves account metadata, credential snapshots, and the latest quota cache under `~/.paseo/agy-switch/` with directory permissions `0700` and file permissions `0600`. Temporary login directories created during "Add account" are removed immediately after completion, cancellation, or timeout.
-- Shared session directory: all accounts share the existing `~/.gemini/antigravity-cli` directory; the plugin does not isolate `HOME`, modify Paseo's built-in provider, poll idle accounts in the background, or auto-switch accounts.
-- Quota cache: quota is fetched on demand with a 5-minute cache and manual refresh button. Switching accounts clears the cache immediately.
+- Local storage: saves account metadata, offline quota snapshots, auto-switch preferences, credential snapshots, and the latest usage cache under `~/.paseo/agy-switch/` with directory permissions `0700` and file permissions `0600`.
+- Polling discipline: zero background polling when auto-switch is off. When auto-switch is enabled, monitors active-account quota via Paseo turn lifecycle hooks and a 60-second active-account check with a 120-second switch cooldown.

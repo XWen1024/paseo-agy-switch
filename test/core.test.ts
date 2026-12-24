@@ -10,6 +10,9 @@ import {
   extractEmailFromCredential,
   keychainOutputToHex,
   parseRunningAgyPids,
+  parseRunningAgyProcesses,
+  parseWindowsAgyProcesses,
+  verifyCredentialMatch,
 } from "../server/credentials";
 import { normalizeSignInCode } from "../server/signin";
 import { AccountStore, buildAccountId } from "../server/store";
@@ -154,7 +157,9 @@ test("AccountStore saves, reads, switches, and deletes snapshots with strict per
     assert.equal(saved.email, "work@example.com");
 
     const tokenStat = await fs.stat(path.join(tmpDir, "tokens", `${saved.id}.json`));
-    assert.equal(tokenStat.mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(tokenStat.mode & 0o777, 0o600);
+    }
 
     const cred = await store.readAccountCredential(saved.id);
     assert.equal(Buffer.from(cred.payload, "base64").toString("utf8"), "secret");
@@ -337,4 +342,131 @@ test("AccountStore saveAccountSnapshot with markActive=false preserves activeAcc
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("parseRunningAgyProcesses distinguishes Paseo-owned agy acp from external terminal agy", () => {
+  const psOutput = [
+    "  100    1 /usr/local/bin/paseo paseo daemon",
+    "  201  100 /Users/test/.local/bin/agy /Users/test/.local/bin/agy acp --disable-telemetry",
+    "  202  100 /Users/test/.local/bin/agy agy usage --json",
+    "  305  100 /bin/sh -c agy acp",
+    "  306  305 /Users/test/.local/bin/agy /Users/test/.local/bin/agy acp --disable-telemetry",
+    "  401  999 /Users/test/.local/bin/agy agy",
+    "  402  999 /Users/test/.local/bin/agy /Users/test/.local/bin/agy acp --disable-telemetry",
+  ].join("\n");
+
+  const procs = parseRunningAgyProcesses(psOutput, { selfPid: 555, paseoDaemonPid: 100 });
+  assert.deepEqual(
+    procs.map((p) => ({ pid: p.pid, isAcp: p.isAcp, ownedByPaseo: p.ownedByPaseo })),
+    [
+      { pid: 201, isAcp: true, ownedByPaseo: true },
+      { pid: 306, isAcp: true, ownedByPaseo: true },
+      { pid: 401, isAcp: false, ownedByPaseo: false },
+      { pid: 402, isAcp: true, ownedByPaseo: false },
+    ],
+  );
+});
+
+test("parseWindowsAgyProcesses detects active Windows agy.exe sessions and ignores usage/--login", () => {
+  const json = JSON.stringify([
+    {
+      ProcessId: 1010,
+      ParentProcessId: 500,
+      Name: "agy.exe",
+      CommandLine: '"C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe" acp --disable-telemetry',
+    },
+    {
+      ProcessId: 1011,
+      ParentProcessId: 500,
+      Name: "agy.exe",
+      CommandLine: '"C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe" usage --json',
+    },
+    {
+      ProcessId: 1012,
+      ParentProcessId: 900,
+      Name: "agy.exe",
+      CommandLine: '"C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe"',
+    },
+  ]);
+
+  const procs = parseWindowsAgyProcesses(json, { selfPid: 9999, paseoDaemonPid: 500 });
+  assert.deepEqual(
+    procs.map((p) => ({ pid: p.pid, isAcp: p.isAcp, ownedByPaseo: p.ownedByPaseo })),
+    [
+      { pid: 1010, isAcp: true, ownedByPaseo: true },
+      { pid: 1012, isAcp: false, ownedByPaseo: false },
+    ],
+  );
+});
+
+test("AccountStore upgrades legacy v1 config.json cleanly with default autoSwitch fields", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-agy-legacy-"));
+  try {
+    await fs.writeFile(
+      path.join(tmpDir, "config.json"),
+      JSON.stringify({
+        version: 1,
+        activeAccountId: "main",
+        accounts: [
+          {
+            id: "main",
+            alias: "主号",
+            email: "main@example.com",
+            savedAt: "2026-12-01T00:00:00Z",
+          },
+        ],
+      }),
+    );
+
+    const store = new AccountStore(tmpDir);
+    const config = await store.readConfig();
+    assert.equal(config.autoSwitch.enabled, false);
+    assert.equal(config.autoSwitch.quotaGroup, "any");
+    assert.equal(config.autoSwitch.countdownSeconds, 6);
+    assert.equal(config.autoSwitch.reloadIdleSessions, true);
+    assert.equal(config.autoSwitch.autoResumeFailedTurn, false);
+    assert.equal(config.lastAutoSwitchAtMs, 0);
+    assert.equal(config.accounts[0]?.disabled, false);
+    assert.deepEqual(config.accounts[0]?.groups, []);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("parseRunningAgyProcesses resolves Paseo ancestor through plugin-host and detects antigravity-cli language_server", () => {
+  const psOutput = [
+    "  100    1 /usr/local/bin/paseo paseo daemon",
+    "  150  100 /usr/bin/node /usr/local/lib/paseo/plugin-host.js",
+    "  555  150 /usr/bin/node /plugins/paseo-agy-switch/index.server.js",
+    "  201  100 /Users/test/.local/bin/agy /Users/test/.local/bin/agy acp --disable-telemetry",
+    "  310  999 /Users/test/.gemini/bin/language_server_macos /Users/test/.gemini/bin/language_server_macos --app_data_dir /Users/test/.gemini/antigravity-cli",
+  ].join("\n");
+
+  // 插件的直接父进程是 plugin-host(150)，而非 paseo daemon(100)，依然应正确识别 201 归属于同一 Paseo 树
+  const procs = parseRunningAgyProcesses(psOutput, { selfPid: 555, paseoDaemonPid: 150 });
+  assert.deepEqual(
+    procs.map((p) => ({ pid: p.pid, kind: p.kind, ownedByPaseo: p.ownedByPaseo })),
+    [
+      { pid: 201, kind: "agy-acp", ownedByPaseo: true },
+      { pid: 310, kind: "language-server", ownedByPaseo: false },
+    ],
+  );
+});
+
+test("verifyCredentialMatch detects readback mismatch cleanly", () => {
+  const credA = {
+    storage: "file" as const,
+    encoding: "base64" as const,
+    payload: Buffer.from(JSON.stringify({ id_token_email: "a@example.com", token: { access_token: "1" } })).toString("base64"),
+  };
+  const credB = {
+    storage: "file" as const,
+    encoding: "base64" as const,
+    payload: Buffer.from(JSON.stringify({ id_token_email: "b@example.com", token: { access_token: "2" } })).toString("base64"),
+  };
+
+  assert.equal(verifyCredentialMatch(credA, credA).ok, true);
+  const mismatch = verifyCredentialMatch(credA, credB);
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.reason ?? "", /b@example\.com/);
 });
